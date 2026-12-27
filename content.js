@@ -800,6 +800,599 @@ function siyuanCleanZhihu(root, sourceURL) {
     });
 }
 
+const SIYUAN_X_STATUS_TEXT_SELECTOR = '[data-testid="tweetText"], div[dir="auto"].whitespace-pre-wrap';
+const SIYUAN_X_SHOW_MORE_PATTERN = /显示更多|Show more/i;
+
+function siyuanGetXStatusID(sourceURL) {
+    let url;
+    try {
+        url = new URL(sourceURL);
+    } catch {
+        return "";
+    }
+    const hostname = url.hostname.toLowerCase();
+    if (hostname !== "x.com" && !hostname.endsWith(".x.com")) {
+        return "";
+    }
+    const match = /(?:^|\/)status\/(\d+)(?:\/|$)/.exec(url.pathname);
+    return match ? match[1] : "";
+}
+
+function siyuanIsXStatusLink(link, statusID, baseURL) {
+    const href = link.getAttribute("href");
+    if (!href) {
+        return false;
+    }
+    try {
+        const pathname = new URL(href, baseURL).pathname.replace(/\/+$/, "");
+        // 已编辑帖子的时间链接会指向 /status/<id>/history，而不是 /status/<id>。
+        return pathname.endsWith("/status/" + statusID) ||
+            pathname.includes("/status/" + statusID + "/");
+    } catch {
+        return false;
+    }
+}
+
+function siyuanGetXStatusArticles(doc) {
+    return Array.from(doc.querySelectorAll("article")).filter((article) =>
+        !(article.parentElement && article.parentElement.closest("article")));
+}
+
+function siyuanGetXArticleStatusInfo(article, baseURL) {
+    for (const link of Array.from(article.querySelectorAll("a[href]"))) {
+        // 正文里的链接可能指向其他帖子，不能当作这篇文章自己的状态 ID。
+        if (link.closest("article") !== article || link.closest(SIYUAN_X_STATUS_TEXT_SELECTOR)) {
+            continue;
+        }
+        try {
+            const match = /^\/([^/]+)\/status\/(\d+)(?:\/|$)/.exec(
+                new URL(link.getAttribute("href"), baseURL).pathname);
+            if (match) {
+                return {handle: match[1], statusID: match[2]};
+            }
+        } catch (e) {
+            // Ignore malformed links and keep looking for the article's own status link.
+        }
+    }
+    return null;
+}
+
+function siyuanGetXArticleStatusID(article, baseURL) {
+    const info = siyuanGetXArticleStatusInfo(article, baseURL);
+    return info ? info.statusID : "";
+}
+
+function siyuanFindXStatusRoots(doc, statusID, sourceURL) {
+    const baseURL = doc.baseURI || sourceURL;
+    return siyuanGetXStatusArticles(doc).filter((article) => {
+        const articleStatusID = siyuanGetXArticleStatusID(article, baseURL);
+        if (articleStatusID) {
+            return articleStatusID === statusID;
+        }
+        return Array.from(article.querySelectorAll("a[href]")).some((link) =>
+            link.closest("article") === article && siyuanIsXStatusLink(link, statusID, baseURL));
+    });
+}
+
+function siyuanFindXStatusRoot(doc, statusID, sourceURL) {
+    const roots = siyuanFindXStatusRoots(doc, statusID, sourceURL);
+    // 视频浮层会把主栏标为 aria-hidden；正文和评论应取右侧可见的副本。
+    return roots.find((article) => siyuanFindXStatusText(article)) || roots[0];
+}
+
+function siyuanFindXStatusReplies(doc, statusID, sourceURL) {
+    const articles = siyuanGetXStatusArticles(doc);
+    const root = siyuanFindXStatusRoot(doc, statusID, sourceURL);
+    const rootIndex = root ? articles.indexOf(root) : -1;
+    if (rootIndex < 0) {
+        return [];
+    }
+    const baseURL = doc.baseURI || sourceURL;
+    // 视频浮层会在主栏和右侧栏各渲染一份时间线；同一状态只保留第一次出现的帖子。
+    const seenStatusIDs = new Set([statusID]);
+    return articles.slice(rootIndex + 1).filter((article) => {
+        const articleStatusID = siyuanGetXArticleStatusID(article, baseURL);
+        if (!articleStatusID) {
+            return true;
+        }
+        if (seenStatusIDs.has(articleStatusID)) {
+            return false;
+        }
+        seenStatusIDs.add(articleStatusID);
+        return true;
+    });
+}
+
+function siyuanFindXStatusText(article) {
+    return Array.from(article.querySelectorAll(SIYUAN_X_STATUS_TEXT_SELECTOR)).find((text) =>
+        text.closest("article") === article &&
+        !text.closest('form, [hidden], [inert], [aria-hidden="true"]') &&
+        "" !== text.textContent.trim());
+}
+
+// X 的 React 树用嵌套 span 排版，且靠 CSS white-space: pre-wrap 保留换行。
+// Readability 会丢弃这类无语义 div。这里仅把已显示的正文转换成段落和链接，
+// 避免剪到仅供读屏器读取的原文或整串回复。
+function siyuanNormalizeXStatusText(body, doc) {
+    const content = body.cloneNode(true);
+    let truncated = false;
+    content.querySelectorAll("button").forEach((button) => {
+        if (SIYUAN_X_SHOW_MORE_PATTERN.test(button.textContent.trim())) {
+            truncated = true;
+        }
+        button.remove();
+    });
+    let span;
+    while ((span = content.querySelector("span"))) {
+        span.replaceWith(...span.childNodes);
+    }
+
+    const replaceLineBreaks = (root) => {
+        for (const node of Array.from(root.childNodes)) {
+            if (node.nodeType === Node.TEXT_NODE) {
+                if (!/[\r\n]/.test(node.nodeValue)) {
+                    continue;
+                }
+                const fragment = doc.createDocumentFragment();
+                node.nodeValue.split(/\r\n?|\n/).forEach((part, index) => {
+                    if (index > 0) {
+                        fragment.appendChild(doc.createElement("br"));
+                    }
+                    if (part) {
+                        fragment.appendChild(doc.createTextNode(part));
+                    }
+                });
+                node.replaceWith(fragment);
+            } else if (node.nodeType === Node.ELEMENT_NODE && !["BR", "IMG"].includes(node.tagName)) {
+                replaceLineBreaks(node);
+            }
+        }
+    };
+
+    const tokens = [];
+    const addTextTokens = (value) => {
+        value.split(/\r\n?|\n/).forEach((part, index) => {
+            if (index > 0) {
+                tokens.push({type: "break"});
+            }
+            if (part) {
+                tokens.push({type: "text", value: part});
+            }
+        });
+    };
+    for (const node of Array.from(content.childNodes)) {
+        if (node.nodeType === Node.TEXT_NODE) {
+            addTextTokens(node.nodeValue);
+        } else if (node.nodeType === Node.ELEMENT_NODE) {
+            if (node.tagName === "BR") {
+                tokens.push({type: "break"});
+            } else {
+                const clone = node.cloneNode(true);
+                replaceLineBreaks(clone);
+                tokens.push({type: "node", node: clone});
+            }
+        }
+    }
+
+    const article = doc.createElement("article");
+    let paragraph = doc.createElement("p");
+    let hasContent = false;
+    const finishParagraph = () => {
+        while (paragraph.lastChild && (
+            paragraph.lastChild.nodeName === "BR" ||
+            (paragraph.lastChild.nodeType === Node.TEXT_NODE && !paragraph.lastChild.nodeValue.trim()))) {
+            paragraph.lastChild.remove();
+        }
+        if (paragraph.firstChild) {
+            article.appendChild(paragraph);
+        }
+        paragraph = doc.createElement("p");
+        hasContent = false;
+    };
+    const nodeHasContent = (node) => node.tagName === "IMG" || "" !== node.textContent.trim();
+
+    let index = 0;
+    while (index < tokens.length) {
+        const token = tokens[index];
+        if (token.type === "break") {
+            let breaks = 0;
+            while (index < tokens.length) {
+                if (tokens[index].type === "break") {
+                    breaks++;
+                    index++;
+                } else if (tokens[index].type === "text" && "" === tokens[index].value.trim()) {
+                    index++;
+                } else {
+                    break;
+                }
+            }
+            if (breaks >= 2) {
+                finishParagraph();
+            } else if (hasContent) {
+                paragraph.appendChild(doc.createElement("br"));
+            }
+            continue;
+        }
+        if (token.type === "text") {
+            if (!hasContent && "" === token.value.trim()) {
+                index++;
+                continue;
+            }
+            paragraph.appendChild(doc.createTextNode(token.value));
+            if (token.value.trim()) {
+                hasContent = true;
+            }
+        } else if (nodeHasContent(token.node)) {
+            paragraph.appendChild(token.node);
+            hasContent = true;
+        }
+        index++;
+    }
+    finishParagraph();
+    if (truncated) {
+        const paragraphs = article.querySelectorAll("p");
+        const lastParagraph = paragraphs[paragraphs.length - 1];
+        if (lastParagraph && !/(?:…|\.\.\.)$/.test(lastParagraph.textContent.trim())) {
+            lastParagraph.appendChild(doc.createTextNode("…"));
+        }
+    }
+    return article;
+}
+
+function siyuanGetXAuthorInfo(article, doc) {
+    const ownLeaves = Array.from(article.querySelectorAll("div, span")).filter((element) =>
+        element.closest("article") === article && !element.children.length && "" !== element.textContent.trim());
+    const nameElement = ownLeaves.find((element) =>
+        element.tagName === "DIV" && element.classList.contains("font-semibold") &&
+        element.classList.contains("text-primary"));
+    const handleElement = ownLeaves.find((element) =>
+        element.tagName === "SPAN" && element.classList.contains("text-secondary") &&
+        /^@[A-Za-z0-9_]+$/.test(element.textContent.trim()));
+    const avatar = Array.from(article.querySelectorAll("img[alt]")).find((image) =>
+        image.closest("article") === article && /^@[A-Za-z0-9_]+$/.test(image.getAttribute("alt") || ""));
+
+    let name = nameElement ? nameElement.textContent.replace(/\s+/g, " ").trim() : "";
+    let handle = handleElement ? handleElement.textContent.trim().slice(1) :
+        avatar ? avatar.getAttribute("alt").slice(1) : "";
+    const baseURL = doc.baseURI || "https://x.com";
+    const ownLinks = Array.from(article.querySelectorAll("a[href]")).filter((link) =>
+        link.closest("article") === article);
+    const statusLink = ownLinks.find((link) => {
+        const text = link.textContent.trim();
+        if (!text || text.startsWith("@")) {
+            return false;
+        }
+        try {
+            return /^\/[^/]+\/status\/\d+\/?$/.test(new URL(link.getAttribute("href"), baseURL).pathname);
+        } catch {
+            return false;
+        }
+    });
+    let timeText = "";
+    if (statusLink) {
+        timeText = statusLink.textContent.replace(/\s+/g, " ").trim();
+        const url = new URL(statusLink.getAttribute("href"), baseURL);
+        if (!handle) {
+            const match = /^\/([^/]+)\/status\/\d+\/?$/.exec(url.pathname);
+            handle = match ? decodeURIComponent(match[1]) : "";
+        }
+    } else {
+        const timeElement = ownLeaves.find((element) =>
+            element.tagName === "SPAN" && element.classList.contains("inline-flex") &&
+            element.classList.contains("w-fit"));
+        timeText = timeElement ? timeElement.textContent.replace(/\s+/g, " ").trim() : "";
+    }
+    return {name, handle, timeText};
+}
+
+function siyuanFormatXAuthorInfo(info) {
+    const parts = [];
+    if (info.name) {
+        parts.push(info.name);
+    }
+    if (info.handle) {
+        parts.push("@" + info.handle);
+    }
+    if (info.timeText) {
+        parts.push(info.timeText);
+    }
+    return parts.join(" · ");
+}
+
+function siyuanCreateXImageParagraph(doc, src, alt) {
+    const image = doc.createElement("img");
+    image.setAttribute("src", src);
+    if (alt) {
+        image.setAttribute("alt", alt);
+    }
+    const paragraph = doc.createElement("p");
+    paragraph.appendChild(image);
+    return paragraph;
+}
+
+function siyuanCreateXVideoLinkParagraph(doc, url) {
+    const link = doc.createElement("a");
+    link.setAttribute("href", url);
+    link.textContent = url;
+    const paragraph = doc.createElement("p");
+    paragraph.appendChild(link);
+    return paragraph;
+}
+
+function siyuanExtractXStatusAttachments(article, doc) {
+    const baseURL = doc.baseURI || "https://x.com";
+    const attachments = [];
+    for (const link of Array.from(article.querySelectorAll("a[href]")).filter((item) =>
+        item.closest("article") === article)) {
+        let url;
+        try {
+            url = new URL(link.getAttribute("href"), baseURL);
+        } catch {
+            continue;
+        }
+        if (!/^\/[^/]+\/status\/\d+\/photo\/\d+\/?$/.test(url.pathname)) {
+            continue;
+        }
+        const image = link.querySelector("img[src]");
+        if (image) {
+            attachments.push(siyuanCreateXImageParagraph(doc, image.getAttribute("src"), image.getAttribute("alt") || ""));
+        }
+    }
+    const statusInfo = siyuanGetXArticleStatusInfo(article, baseURL);
+    let videoIndex = 0;
+    for (const video of Array.from(article.querySelectorAll("video")).filter((item) =>
+        item.closest("article") === article)) {
+        videoIndex++;
+        if (statusInfo) {
+            const videoURL = `https://x.com/${statusInfo.handle}/status/${statusInfo.statusID}/video/${videoIndex}`;
+            attachments.push(siyuanCreateXVideoLinkParagraph(doc, videoURL));
+        }
+    }
+    return attachments;
+}
+
+function siyuanGetXQuotedStatus(article, doc) {
+    const nested = Array.from(article.querySelectorAll("article")).find((candidate) =>
+        candidate.parentElement && candidate.parentElement.closest("article") === article);
+    if (!nested) {
+        return null;
+    }
+    const text = siyuanFindXStatusText(nested);
+    if (!text) {
+        return null;
+    }
+    const normalized = siyuanNormalizeXStatusText(text, doc);
+    if ("" === normalized.textContent.trim()) {
+        return null;
+    }
+    return {info: siyuanGetXAuthorInfo(nested, doc), content: normalized};
+}
+
+function siyuanBuildXStatusComment(article, doc) {
+    const text = siyuanFindXStatusText(article);
+    if (!text) {
+        return null;
+    }
+    const info = siyuanGetXAuthorInfo(article, doc);
+    const author = siyuanFormatXAuthorInfo(info);
+    if (!author) {
+        return null;
+    }
+    const normalized = siyuanNormalizeXStatusText(text, doc);
+    if ("" === normalized.textContent.trim()) {
+        return null;
+    }
+
+    const heading = doc.createElement("h6");
+    heading.textContent = author;
+    const body = doc.createElement("blockquote");
+    while (normalized.firstChild) {
+        body.appendChild(normalized.firstChild);
+    }
+    for (const attachment of siyuanExtractXStatusAttachments(article, doc)) {
+        body.appendChild(attachment);
+    }
+    const quoted = siyuanGetXQuotedStatus(article, doc);
+    if (quoted) {
+        const quotedAuthor = siyuanFormatXAuthorInfo(quoted.info);
+        if (quotedAuthor) {
+            const label = doc.createElement("p");
+            const strong = doc.createElement("strong");
+            strong.textContent = "引用帖子：" + quotedAuthor;
+            label.appendChild(strong);
+            body.appendChild(label);
+        }
+        const quote = doc.createElement("blockquote");
+        while (quoted.content.firstChild) {
+            quote.appendChild(quoted.content.firstChild);
+        }
+        body.appendChild(quote);
+    }
+    return {heading, body};
+}
+
+async function siyuanExpandXStatusLongPosts(sourceDoc, sourceURL) {
+    const statusID = siyuanGetXStatusID(sourceURL);
+    if (!statusID) {
+        return;
+    }
+    const articles = [];
+    const root = siyuanFindXStatusRoot(sourceDoc, statusID, sourceURL);
+    if (root) {
+        articles.push(root, ...siyuanFindXStatusReplies(sourceDoc, statusID, sourceURL));
+    }
+    const buttons = [];
+    for (const article of articles) {
+        const text = siyuanFindXStatusText(article);
+        if (!text) {
+            continue;
+        }
+        for (const button of text.querySelectorAll("button")) {
+            if (SIYUAN_X_SHOW_MORE_PATTERN.test(button.textContent.trim())) {
+                buttons.push(button);
+            }
+        }
+    }
+    if (0 === buttons.length) {
+        return;
+    }
+    for (const button of buttons) {
+        try {
+            button.click();
+        } catch (e) {
+            console.warn("Failed to expand X post:", e);
+        }
+    }
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const pending = buttons.some((button) =>
+            button.isConnected && SIYUAN_X_SHOW_MORE_PATTERN.test(button.textContent.trim()));
+        if (!pending) {
+            break;
+        }
+    }
+}
+
+function siyuanPrepareXStatus(tempDoc, sourceURL) {
+    const statusID = siyuanGetXStatusID(sourceURL);
+    if (!statusID) {
+        return false;
+    }
+    const article = siyuanFindXStatusRoot(tempDoc, statusID, sourceURL);
+    const text = article && siyuanFindXStatusText(article);
+    if (!text) {
+        return false;
+    }
+    const normalized = siyuanNormalizeXStatusText(text, tempDoc);
+    if ("" === normalized.textContent.trim()) {
+        return false;
+    }
+    // 视频浮层的可见副本可能不包含播放器，从同一帖子的其他渲染副本补回视频链接。
+    const attachmentSources = new Set();
+    for (const root of siyuanFindXStatusRoots(tempDoc, statusID, sourceURL)) {
+        for (const attachment of siyuanExtractXStatusAttachments(root, tempDoc)) {
+            const image = attachment.querySelector("img");
+            const source = image ? image.getAttribute("src") || "" : attachment.outerHTML;
+            if (!source || attachmentSources.has(source)) {
+                continue;
+            }
+            attachmentSources.add(source);
+            normalized.appendChild(attachment);
+        }
+    }
+    const comments = siyuanFindXStatusReplies(tempDoc, statusID, sourceURL)
+        .map((article) => siyuanBuildXStatusComment(article, tempDoc))
+        .filter(Boolean);
+    if (0 < comments.length) {
+        const commentsTitle = tempDoc.createElement("h5");
+        commentsTitle.textContent = `评论（${comments.length}）`;
+        normalized.appendChild(tempDoc.createElement("hr"));
+        normalized.appendChild(commentsTitle);
+        for (const comment of comments) {
+            normalized.appendChild(comment.heading);
+            normalized.appendChild(comment.body);
+        }
+    }
+    tempDoc.body.replaceChildren(normalized);
+    return true;
+}
+
+const SIYUAN_GITHUB_RESERVED_PROFILES = new Set([
+    "about", "account", "apps", "collections", "contact", "customer-stories", "dashboard", "enterprise",
+    "events", "explore", "features", "issues", "join", "login", "logout", "marketplace", "new",
+    "notifications", "organizations", "orgs", "pricing", "pulls", "readme", "search", "security",
+    "settings", "signup", "site", "solutions", "sponsors", "stars", "topics", "trending", "watching",
+]);
+
+// GitHub 个人/组织主页把 profile README 直接渲染在“仓库”列表上方；它不是仓库列表的一部分。
+function siyuanGetGitHubProfileReadme(doc, sourceURL) {
+    let url;
+    try {
+        url = new URL(sourceURL);
+    } catch (e) {
+        return null;
+    }
+    const hostname = url.hostname.toLowerCase();
+    if (hostname !== "github.com" && hostname !== "www.github.com") {
+        return null;
+    }
+    const segments = url.pathname.split("/").filter(Boolean);
+    let firstSegment = "";
+    try {
+        firstSegment = segments.length ? decodeURIComponent(segments[0]).toLowerCase() : "";
+    } catch (e) {
+        return null;
+    }
+    const isProfile = (segments.length === 1 && !SIYUAN_GITHUB_RESERVED_PROFILES.has(firstSegment)) ||
+        (segments.length === 2 && segments[0] === "orgs");
+    if (!isProfile) {
+        return null;
+    }
+    const readme = doc.querySelector("article.markdown-body.entry-content");
+    if (!readme || !readme.parentElement) {
+        return null;
+    }
+    const hasReadmeHeader = Array.from(readme.parentElement.querySelectorAll("a[href]")).some((link) =>
+        link.closest("article") !== readme && "readme.md" === link.textContent.trim().toLowerCase());
+    return hasReadmeHeader ? readme : null;
+}
+
+function siyuanNormalizeGitHubReadme(article, baseURL) {
+    const readme = article.cloneNode(true);
+    // 标题旁的链接图标是 GitHub 的页面控件，不是 README 内容。
+    readme.querySelectorAll('a.anchor[href^="#"]').forEach((anchor) => anchor.remove());
+    for (const heading of Array.from(readme.querySelectorAll(".markdown-heading"))) {
+        heading.replaceWith(...Array.from(heading.childNodes));
+    }
+    // GitHub 用自定义元素包裹表格以增强可访问性，剪藏时还原成标准 table。
+    for (const wrapper of Array.from(readme.querySelectorAll(
+        "markdown-accessiblity-table, markdown-accessibility-table"))) {
+        wrapper.replaceWith(...Array.from(wrapper.childNodes));
+    }
+    readme.querySelectorAll("a[href]").forEach((link) => {
+        const href = link.getAttribute("href");
+        if (!href || href.startsWith("#")) {
+            return;
+        }
+        try {
+            link.setAttribute("href", new URL(href, baseURL).href);
+        } catch (e) {
+            // Keep the original attribute for non-standard links.
+        }
+    });
+    readme.querySelectorAll("img[src]").forEach((image) => {
+        const src = image.getAttribute("src");
+        if (!src || src.startsWith("data:") || src.startsWith("blob:")) {
+            return;
+        }
+        try {
+            image.setAttribute("src", new URL(src, baseURL).href);
+        } catch (e) {
+            // Keep the original attribute for non-standard image sources.
+        }
+    });
+    return readme;
+}
+
+function siyuanPrepareGitHubProfile(tempDoc, sourceURL) {
+    const readme = siyuanGetGitHubProfileReadme(tempDoc, sourceURL);
+    if (!readme) {
+        return null;
+    }
+    const normalized = siyuanNormalizeGitHubReadme(readme, tempDoc.baseURI || sourceURL);
+    const rawTitle = tempDoc.title.trim();
+    const title = rawTitle.replace(/\s*[·|-]\s*GitHub\s*$/i, "").trim() ||
+        normalized.querySelector("h1")?.textContent.trim() || "GitHub";
+    const excerpt = tempDoc.querySelector('meta[name="description"]')?.getAttribute("content")?.trim() || "";
+    return {
+        title,
+        siteName: "GitHub",
+        excerpt,
+        content: normalized.outerHTML,
+    };
+}
+
 function adaptMSN(tempDoc) {
     if (tempDoc.documentURI.indexOf("msn.cn") !== -1) {
         // 删除掉其他不相关文章
@@ -1290,22 +1883,32 @@ const siyuanGetReadability = async (tabId) => {
 
         // 重构并合并 Readability 前处理 https://github.com/siyuan-note/siyuan/issues/13306
         await siyuanPrepareYuqueCards(document);
+        await siyuanExpandXStatusLongPosts(document, document.URL);
         const clonedDoc = await siyuanGetCloneNode(document);
         siyuanCleanZhihu(clonedDoc, document.URL);
+        const xStatusPrepared = siyuanPrepareXStatus(clonedDoc, document.URL);
         const yuqueImageSources = siyuanPrepareYuqueImages(document, clonedDoc);
         siyuanNormalizeYuqueCodeBlocks(clonedDoc);
 
-        const article = new Readability(clonedDoc, {
-            keepClasses: true,
-            charThreshold: 16,
-            debug: true,
-        }).parse();
+        const article = siyuanPrepareGitHubProfile(clonedDoc, document.URL) ||
+            new Readability(clonedDoc, {
+                keepClasses: true,
+                charThreshold: xStatusPrepared ? 1 : 16,
+                debug: true,
+            }).parse();
         if (!article?.content) {
             void siyuanShowTipByKey("tip_readability_failed", 7000);
             return;
         }
         const tempElement = document.createElement("div");
         tempElement.innerHTML = article.content;
+        if (xStatusPrepared) {
+            // X 的页面摘要元数据仍是未翻译原文，数据库模板中的摘要也使用译文正文。
+            const firstParagraph = tempElement.querySelector("p");
+            if (firstParagraph) {
+                article.excerpt = firstParagraph.textContent.trim();
+            }
+        }
         siyuanRestoreYuqueImages(tempElement, yuqueImageSources);
         simplifyNestedTags(tempElement, "DIV");
         simplifyNestedTags(tempElement, "SPAN");
